@@ -6,9 +6,9 @@ import argparse
 import logging
 
 from monitor_common import configure_logging, run_monitoring
-from atlas_sampler import AtlasSampler
-from jetson_sampler import JetsonSampler
-from pc_sampler import PCSampler
+from sampler.atlas_sampler import AtlasSampler
+from sampler.jetson_sampler import JetsonSampler
+from sampler.pc_sampler import PCSampler
 
 LOGGER = logging.getLogger(__name__)
 

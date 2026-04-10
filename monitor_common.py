@@ -8,7 +8,7 @@ from datetime import datetime
 import logging
 from typing import Callable
 
-from sampler_common import SystemSampler
+from sampler.sampler_common import SystemSampler
 
 FIELDNAMES = [
     "cpu_usage (percentage)",

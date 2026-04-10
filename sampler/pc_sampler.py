@@ -5,7 +5,7 @@ from typing import Any
 
 import psutil
 
-from sampler_common import NetworkSampler
+from sampler.sampler_common import NetworkSampler
 
 
 LOGGER = logging.getLogger(__name__)
