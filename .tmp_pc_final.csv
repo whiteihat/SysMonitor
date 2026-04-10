@@ -1,0 +1,9 @@
+cpu_usage (percentage),ram_usage (GB),gpu_usage (percentage),internet_status,power usage (watt),data send (KB),date/time
+0.0,18.05,0.0,Online,0.0,0.0,00:00.2
+34.0,18.05,0.0,Online,0.0,13.87,00:00.2
+28.5,18.05,0.0,Online,0.0,98.85,00:00.4
+31.8,18.05,0.0,Online,0.0,160.92,00:00.6
+43.7,18.05,0.0,Online,0.0,296.09,00:00.9
+59.7,18.07,0.0,Online,0.0,118.63,00:01.1
+44.3,18.07,0.0,Online,0.0,99.98,00:01.3
+82.0,18.07,0.0,Online,0.0,102.98,00:01.5

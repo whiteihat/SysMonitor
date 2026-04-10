@@ -1,47 +1,26 @@
-# jetson_monitor.py
-# 用途: 在Jetson Orin上采集系统资源 (CPU/GPU/RAM/Power)
-# 依赖: psutil, tegrastats
-# 使用: python jetson_monitor.py [--interval 1] [--output metrics.csv]
+"""Jetson monitor with unified CSV output format."""
 
 import argparse
 import csv
+import logging
 import re
-import socket
+import shutil
 import subprocess
-from datetime import datetime
+import time
 
 import psutil
 
-
-FIELDNAMES = [
-    'cpu_usage (percentage)',
-    'ram_usage (GB)',
-    'gpu_usage (percentage)',
-    'internet_status',
-    'power usage (watt)',
-    'data send (KB)',
-    'date/time',
-]
+from monitor_common import (
+    FIELDNAMES,
+    NetworkSampler,
+    RelativeClock,
+    absolute_timestamp,
+    configure_logging,
+    sleep_until_next_cycle,
+)
 
 
-LAST_SENT_BYTES = psutil.net_io_counters().bytes_sent
-
-
-def get_internet_status():
-    try:
-        socket.create_connection(('8.8.8.8', 53), timeout=1)
-        return 'Online'
-    except OSError:
-        return 'Offline'
-
-
-def get_data_send_kb():
-    global LAST_SENT_BYTES
-
-    current_sent = psutil.net_io_counters().bytes_sent
-    delta_bytes = max(0, current_sent - LAST_SENT_BYTES)
-    LAST_SENT_BYTES = current_sent
-    return delta_bytes / 1024.0
+LOGGER = logging.getLogger(__name__)
 
 
 def parse_tegrastats_line(line):
@@ -67,47 +46,115 @@ def parse_tegrastats_line(line):
     return data
 
 
-def format_timestamp():
-    return datetime.now().strftime('%M:%S.%f')[:-5]
+def spawn_tegrastats(interval_seconds):
+    tegrastats_path = shutil.which('tegrastats')
+    if not tegrastats_path:
+        return None
+
+    interval_ms = max(1, int(interval_seconds * 1000))
+    return subprocess.Popen(
+        [tegrastats_path, '--interval', str(interval_ms)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        bufsize=1,
+    )
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--interval', type=float, default=1.0, help='Sampling interval (seconds)')
     parser.add_argument('--output', type=str, default='system_metrics_jetson.csv', help='Output CSV file')
+    parser.add_argument(
+        '--timestamp-mode',
+        choices=['relative', 'absolute'],
+        default='relative',
+        help='Timestamp format mode',
+    )
+    parser.add_argument(
+        '--network-check-interval',
+        type=float,
+        default=5.0,
+        help='Seconds between internet status checks',
+    )
+    parser.add_argument(
+        '--network-timeout',
+        type=float,
+        default=1.5,
+        help='Socket timeout for internet reachability checks',
+    )
     args = parser.parse_args()
 
-    interval_ms = max(1, int(args.interval * 1000))
-    proc = subprocess.Popen(
-        ['tegrastats', '--interval', str(interval_ms)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-    )
+    configure_logging()
 
-    with open(args.output, 'w', newline='') as f:
+    network_sampler = NetworkSampler(
+        status_check_interval=args.network_check_interval,
+        connect_timeout=args.network_timeout,
+    )
+    relative_clock = RelativeClock()
+    proc = spawn_tegrastats(args.interval)
+    fallback_cpu_mode = False
+
+    if args.timestamp_mode == 'absolute':
+        format_timestamp = absolute_timestamp
+    else:
+        format_timestamp = relative_clock.format
+
+    psutil.cpu_percent(interval=None)
+
+    with open(args.output, 'w', newline='', encoding='utf-8') as f:
         writer = csv.DictWriter(f, fieldnames=FIELDNAMES)
         writer.writeheader()
-        print(f'Monitoring started. Press Ctrl+C to stop. Saving to {args.output}')
+        LOGGER.info('Monitoring started. Press Ctrl+C to stop. Saving to %s', args.output)
+        if proc is None:
+            LOGGER.warning('tegrastats not found. GPU/power metrics will stay 0.')
         try:
-            for line in proc.stdout:
-                stats = parse_tegrastats_line(line)
+            while True:
+                cycle_start = time.perf_counter()
+                stats = {
+                    'cpu_usage (percentage)': 0.0,
+                    'gpu_usage (percentage)': 0.0,
+                    'power usage (watt)': 0.0,
+                }
+
+                if proc is not None and proc.stdout is not None:
+                    line = proc.stdout.readline()
+                    if line:
+                        stats = parse_tegrastats_line(line)
+                    elif proc.poll() is not None:
+                        proc = None
+                        fallback_cpu_mode = True
+                        LOGGER.warning('tegrastats exited. GPU/power metrics will stay 0.')
+
+                if proc is None:
+                    fallback_cpu_mode = True
+
+                if fallback_cpu_mode:
+                    cpu_usage = psutil.cpu_percent(interval=args.interval)
+                else:
+                    cpu_usage = stats['cpu_usage (percentage)']
+                    if cpu_usage == 0.0:
+                        cpu_usage = psutil.cpu_percent(interval=0)
+
                 ram_usage = psutil.virtual_memory().used / (1024**3)
                 row = {
-                    'cpu_usage (percentage)': round(stats['cpu_usage (percentage)'], 2),
+                    'cpu_usage (percentage)': round(cpu_usage, 2),
                     'ram_usage (GB)': round(ram_usage, 2),
                     'gpu_usage (percentage)': round(stats['gpu_usage (percentage)'], 2),
-                    'internet_status': get_internet_status(),
+                    'internet_status': network_sampler.get_internet_status(),
                     'power usage (watt)': round(stats['power usage (watt)'], 2),
-                    'data send (KB)': round(get_data_send_kb(), 2),
+                    'data send (KB)': round(network_sampler.get_data_send_kb(), 2),
                     'date/time': format_timestamp(),
                 }
                 writer.writerow(row)
                 f.flush()
+                if not fallback_cpu_mode:
+                    sleep_until_next_cycle(cycle_start, args.interval)
         except KeyboardInterrupt:
-            print('\nStopped by user')
+            LOGGER.info('Stopped by user')
         finally:
-            proc.terminate()
+            if proc is not None:
+                proc.terminate()
 
 
 if __name__ == '__main__':

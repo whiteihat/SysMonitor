@@ -1,105 +1,172 @@
-# atlas_monitor.py
-# 用途: 在升腾Atlas 200i DK A2上采集系统资源 (CPU + NPU)
-# 依赖: psutil, subprocess调用npu-smi
-# 使用: python atlas_monitor.py [--interval 1] [--output metrics.csv]
+"""Atlas monitor with unified CSV output format."""
 
 import argparse
 import csv
 import glob
+import logging
 import re
-import socket
+import shutil
 import subprocess
-from datetime import datetime
+import time
 
 import psutil
 
-
-FIELDNAMES = [
-    'cpu_usage (percentage)',
-    'ram_usage (GB)',
-    'gpu_usage (percentage)',
-    'internet_status',
-    'power usage (watt)',
-    'data send (KB)',
-    'date/time',
-]
+from monitor_common import (
+    FIELDNAMES,
+    NetworkSampler,
+    RelativeClock,
+    absolute_timestamp,
+    configure_logging,
+    sleep_until_next_cycle,
+)
 
 
-LAST_SENT_BYTES = psutil.net_io_counters().bytes_sent
+LOGGER = logging.getLogger(__name__)
 
 
-def get_internet_status():
-    try:
-        socket.create_connection(('8.8.8.8', 53), timeout=1)
-        return 'Online'
-    except OSError:
-        return 'Offline'
+def discover_power_path():
+    candidates = []
+    candidates.extend(glob.glob('/sys/class/hwmon/hwmon*/power1_input'))
+    candidates.extend(glob.glob('/sys/class/power_supply/*/power_now'))
 
-
-def get_data_send_kb():
-    global LAST_SENT_BYTES
-
-    current_sent = psutil.net_io_counters().bytes_sent
-    delta_bytes = max(0, current_sent - LAST_SENT_BYTES)
-    LAST_SENT_BYTES = current_sent
-    return delta_bytes / 1024.0
-
-
-def get_npu_usage():
-    try:
-        result = subprocess.run(
-            ['npu-smi', 'info', '-t', '2'], capture_output=True, text=True, timeout=2
-        )
-        output = result.stdout
-        usage_match = re.search(r'(?:Usage:\s*)?(\d+(?:\.\d+)?)%', output)
-        if usage_match:
-            return float(usage_match.group(1))
-    except Exception:
-        pass
-
-    return 0.0
-
-
-def get_power_watt():
-    power_paths = []
-    power_paths.extend(glob.glob('/sys/class/hwmon/hwmon*/power1_input'))
-    power_paths.extend(glob.glob('/sys/class/power_supply/*/power_now'))
-
-    for path in power_paths:
+    for path in candidates:
         try:
             with open(path, 'r', encoding='utf-8') as file_handle:
-                raw_value = float(file_handle.read().strip())
-            if raw_value <= 0:
-                continue
-            return raw_value / 1_000_000.0
-        except Exception:
+                _ = float(file_handle.read().strip())
+            return path
+        except (OSError, ValueError):
             continue
+
+    return None
+
+
+def get_npu_usage(npu_smi_path):
+    if not npu_smi_path:
+        return 0.0
+
+    try:
+        result = subprocess.run(
+            [npu_smi_path, 'info', '-t', '2'], capture_output=True, text=True, timeout=2
+        )
+        if result.returncode != 0:
+            return 0.0
+        output = result.stdout
+        usage_match = re.search(r'Usage\s*:?\s*(\d+(?:\.\d+)?)%', output, re.IGNORECASE)
+        if not usage_match:
+            usage_match = re.search(r'(\d+(?:\.\d+)?)%', output)
+        if usage_match:
+            return float(usage_match.group(1))
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return 0.0
 
     return 0.0
 
 
-def format_timestamp():
-    return datetime.now().strftime('%M:%S.%f')[:-5]
+class CachedNpuSampler:
+    def __init__(self, npu_smi_path, refresh_interval_seconds: float):
+        self.npu_smi_path = npu_smi_path
+        self.refresh_interval_seconds = max(0.1, refresh_interval_seconds)
+        self._last_refresh = 0.0
+        self._last_value = 0.0
+
+    def usage_percent(self):
+        now = time.perf_counter()
+        if now - self._last_refresh < self.refresh_interval_seconds:
+            return self._last_value
+
+        self._last_value = get_npu_usage(self.npu_smi_path)
+        self._last_refresh = now
+        return self._last_value
+
+
+def get_power_watt(power_path):
+    if not power_path:
+        return 0.0
+
+    try:
+        with open(power_path, 'r', encoding='utf-8') as file_handle:
+            raw_value = float(file_handle.read().strip())
+        if raw_value <= 0:
+            return 0.0
+        return raw_value / 1_000_000.0
+    except (OSError, ValueError):
+        return 0.0
+
+
+def build_timestamp_formatter(mode):
+    if mode == 'absolute':
+        return absolute_timestamp
+
+    clock = RelativeClock()
+    return clock.format
+
+
+def warmup_cpu_percent():
+    psutil.cpu_percent(interval=None)
 
 
 def main():
+    configure_logging()
+
     parser = argparse.ArgumentParser()
     parser.add_argument('--interval', type=float, default=1.0, help='Sampling interval (seconds)')
     parser.add_argument('--output', type=str, default='system_metrics_atlas.csv', help='Output CSV file')
+    parser.add_argument(
+        '--timestamp-mode',
+        choices=['relative', 'absolute'],
+        default='relative',
+        help='Timestamp format mode',
+    )
+    parser.add_argument(
+        '--network-check-interval',
+        type=float,
+        default=5.0,
+        help='Seconds between internet status checks',
+    )
+    parser.add_argument(
+        '--network-timeout',
+        type=float,
+        default=1.5,
+        help='Socket timeout for internet reachability checks',
+    )
+    parser.add_argument(
+        '--npu-check-interval',
+        type=float,
+        default=5.0,
+        help='Seconds between npu-smi refreshes',
+    )
     args = parser.parse_args()
 
-    with open(args.output, 'w', newline='') as f:
+    npu_smi_path = shutil.which('npu-smi')
+    if not npu_smi_path:
+        LOGGER.warning('npu-smi not found. NPU usage will stay 0.')
+
+    power_path = discover_power_path()
+    if not power_path:
+        LOGGER.warning('no readable power sensor path found. Power usage will stay 0.')
+
+    network_sampler = NetworkSampler(
+        status_check_interval=args.network_check_interval,
+        connect_timeout=args.network_timeout,
+    )
+    format_timestamp = build_timestamp_formatter(args.timestamp_mode)
+    warmup_cpu_percent()
+    npu_sampler = CachedNpuSampler(npu_smi_path, args.npu_check_interval)
+    psutil.cpu_percent(interval=None)
+
+    with open(args.output, 'w', newline='', encoding='utf-8') as f:
         writer = csv.DictWriter(f, fieldnames=FIELDNAMES)
         writer.writeheader()
-        print(f'Monitoring started. Press Ctrl+C to stop. Saving to {args.output}')
+        LOGGER.info('Monitoring started. Press Ctrl+C to stop. Saving to %s', args.output)
         try:
             while True:
-                cpu_usage = psutil.cpu_percent(interval=args.interval)
+                cycle_start = time.perf_counter()
+                cpu_usage = psutil.cpu_percent(interval=0)
                 ram_usage = psutil.virtual_memory().used / (1024**3)
-                gpu_usage = get_npu_usage()
-                internet_status = get_internet_status()
-                power_usage = get_power_watt()
-                data_send_kb = get_data_send_kb()
+                gpu_usage = npu_sampler.usage_percent()
+                internet_status = network_sampler.get_internet_status()
+                power_usage = get_power_watt(power_path)
+                data_send_kb = network_sampler.get_data_send_kb()
 
                 writer.writerow(
                     {
@@ -113,8 +180,9 @@ def main():
                     }
                 )
                 f.flush()
+                sleep_until_next_cycle(cycle_start, args.interval)
         except KeyboardInterrupt:
-            print('\nStopped by user')
+            LOGGER.info('Stopped by user')
 
 
 if __name__ == '__main__':
